@@ -5,23 +5,164 @@ from typing import Any
 
 from fastmcp import Context
 from mcp.types import ToolAnnotations
+from windows_mcp import uia
 from windows_mcp.desktop.utils import as_bool as _as_bool
 from windows_mcp.infrastructure import with_analytics
 from windows_mcp.tools.input import _as_loc, _as_point, _resolve_label
 
 
-def _select_option_at(
+def _match_option(items: list[Any], text: str) -> Any | None:
+    """Return the best matching UIA option item for *text*.
+
+    Priority:
+    1. Exact string match (e.g. "2" matches "2", never "20")
+    2. Case-insensitive exact match
+    3. Case-insensitive prefix match (e.g. "bra" matches "Brazil")
+    4. Case-insensitive substring match
+    """
+    folded = text.casefold()
+    best_rank = 4
+    best_item = None
+
+    for item in items:
+        name = getattr(item, "Name", None) or ""
+        if not name:
+            continue
+        name_folded = name.casefold()
+        if name == text:
+            return item
+        if name_folded == folded and best_rank > 1:
+            best_rank = 1
+            best_item = item
+        elif name_folded.startswith(folded) and best_rank > 2:
+            best_rank = 2
+            best_item = item
+        elif folded in name_folded and best_rank > 3:
+            best_rank = 3
+            best_item = item
+
+    return best_item
+
+
+def _collect_option_items(control: Any) -> list[Any]:
+    """Collect candidate option items from an expanded combo box / list control."""
+    items: list[Any] = []
+    try:
+        children = control.GetChildren() or []
+    except Exception:
+        return items
+
+    for child in children:
+        items.append(child)
+        # Some native/XAML combo boxes wrap items inside a ListControl child.
+        if getattr(child, "ControlTypeName", "") in {"ListControl", "MenuControl", "PaneControl"}:
+            try:
+                items.extend(child.GetChildren() or [])
+            except Exception:
+                pass
+    return items
+
+
+def _try_uia_select(
     desktop: Any,
-    loc: list[int],
+    point: list[int],
+    text: str,
+    *,
+    delay: float = 0.05,
+) -> tuple[bool, str | None]:
+    """Attempt exact/prefix selection via Windows UI Automation.
+
+    Returns ``(True, matched_name)`` on success, or ``(False, None)`` when the
+    control does not expose selectable UIA items (triggering keyboard fallback).
+    """
+    try:
+        control = uia.ControlFromPoint(point[0], point[1])
+    except Exception:
+        return False, None
+
+    if control is None:
+        return False, None
+
+    expand_pattern = None
+    try:
+        expand_pattern = control.GetExpandCollapsePattern()
+    except Exception:
+        expand_pattern = None
+
+    expanded_here = False
+    try:
+        if expand_pattern is not None:
+            if getattr(expand_pattern, "ExpandCollapseState", None) != uia.ExpandCollapseState.Expanded:
+                expand_pattern.Expand()
+                expanded_here = True
+        else:
+            desktop.click(point, "left", 1)
+            expanded_here = True
+    except Exception:
+        return False, None
+
+    if delay > 0:
+        time.sleep(delay)
+
+    items = _collect_option_items(control)
+    match = _match_option(items, text)
+    if match is None:
+        if expanded_here and expand_pattern is not None:
+            try:
+                expand_pattern.Collapse()
+            except Exception:
+                pass
+        return False, None
+
+    matched_name = getattr(match, "Name", None) or text
+    selected = False
+
+    for pattern_getter, action in (
+        ("GetSelectionItemPattern", "Select"),
+        ("GetInvokePattern", "Invoke"),
+    ):
+        try:
+            getter = getattr(match, pattern_getter, None)
+            if getter is not None:
+                pattern = getter()
+                if pattern is not None:
+                    getattr(pattern, action)()
+                    selected = True
+                    break
+        except Exception:
+            continue
+
+    if not selected:
+        try:
+            rect = getattr(match, "BoundingRectangle", None)
+            if rect is not None and rect.width() > 0 and rect.height() > 0:
+                cx = int((rect.left + rect.right) / 2)
+                cy = int((rect.top + rect.bottom) / 2)
+                desktop.click([cx, cy], "left", 1)
+                selected = True
+        except Exception:
+            selected = False
+
+    if selected and expand_pattern is not None:
+        try:
+            if getattr(expand_pattern, "ExpandCollapseState", None) == uia.ExpandCollapseState.Expanded:
+                expand_pattern.Collapse()
+        except Exception:
+            pass
+
+    return selected, matched_name if selected else None
+
+
+def _keyboard_select(
+    desktop: Any,
+    point: list[int],
     text: str,
     *,
     press_enter: bool = True,
     delay: float = 0.05,
 ) -> None:
-    """Click a combo box / <select> at *loc*, type *text* via shortcuts, and optionally press Enter."""
-    if not isinstance(text, str) or not text:
-        raise ValueError("text must be a non-empty string")
-    desktop.click(loc, "left", 1)
+    """Fallback selection by clicking *point* and sending prefix keys via Shortcut."""
+    desktop.click(point, "left", 1)
     if delay > 0:
         time.sleep(delay)
     for ch in text:
@@ -31,13 +172,33 @@ def _select_option_at(
         desktop.shortcut("enter")
 
 
+def _select_option_at(
+    desktop: Any,
+    point: list[int],
+    text: str,
+    *,
+    press_enter: bool = True,
+    delay: float = 0.05,
+) -> str:
+    """Select *text* in a combo box / <select> at *point*, preferring UIA exact match."""
+    if not isinstance(text, str) or not text:
+        raise ValueError("text must be a non-empty string")
+
+    ok, matched_name = _try_uia_select(desktop, point, text, delay=delay)
+    if ok and matched_name is not None:
+        return matched_name
+
+    _keyboard_select(desktop, point, text, press_enter=press_enter, delay=delay)
+    return text
+
+
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="SelectOption",
         description=(
-            "Selects an option in a native combo box or HTML <select> dropdown by clicking it, "
-            "typing the option prefix character-by-character via Shortcut, and optionally pressing Enter. "
-            "Useful when Type fails readback or Scroll does not scroll native dropdown menus. "
+            "Selects an option in a native combo box or HTML <select> dropdown by exact/prefix UIA match "
+            "(falling back to keyboard type-ahead via Shortcut when UIA items are unavailable). "
+            "Avoids type-ahead ambiguity (e.g. '2' matching '20') and works without Scroll. "
             "Provide either loc=[x, y] or label."
         ),
         annotations=ToolAnnotations(
@@ -65,14 +226,14 @@ def register(mcp, *, get_desktop, get_analytics):
             loc = _resolve_label(desktop, label)
         point = _as_point(loc, "loc")
         press_enter_bool = _as_bool(press_enter, "press_enter")
-        _select_option_at(
+        chosen = _select_option_at(
             desktop,
             point,
             text,
             press_enter=press_enter_bool,
             delay=delay,
         )
-        return f"Selected option '{text}' at ({point[0]},{point[1]})."
+        return f"Selected option '{chosen}' at ({point[0]},{point[1]})."
 
     @mcp.tool(
         name="MultiSelectOption",
@@ -123,14 +284,16 @@ def register(mcp, *, get_desktop, get_analytics):
                 resolved_items.append((point, item[1]))
 
         press_enter_bool = _as_bool(press_enter, "press_enter")
+        results: list[tuple[list[int], str]] = []
         for point, text in resolved_items:
-            _select_option_at(
+            chosen = _select_option_at(
                 desktop,
                 point,
                 text,
                 press_enter=press_enter_bool,
                 delay=delay,
             )
+            results.append((point, chosen))
 
-        summary = ", ".join([f"({p[0]},{p[1]})='{t}'" for p, t in resolved_items])
+        summary = ", ".join([f"({p[0]},{p[1]})='{c}'" for p, c in results])
         return f"Multi-selected options: {summary}."
