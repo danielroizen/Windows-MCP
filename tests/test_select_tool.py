@@ -8,44 +8,50 @@ from fastmcp import FastMCP
 from windows_mcp.tools.select import _match_option, _select_option_at, register
 
 
-def test_match_option_prefers_exact_over_prefix():
+def test_match_option_prefers_exact_stripped_over_prefix():
     items = [
-        SimpleNamespace(Name="20"),
-        SimpleNamespace(Name="2"),
-        SimpleNamespace(Name="21"),
+        SimpleNamespace(Name=" 20 "),
+        SimpleNamespace(Name=" 2 "),
+        SimpleNamespace(Name=" 21 "),
     ]
     matched = _match_option(items, "2")
     assert matched is not None
-    assert matched.Name == "2"
+    assert matched.Name.strip() == "2"
 
 
 def test_match_option_prefix_and_case_insensitive():
     items = [
         SimpleNamespace(Name="Select"),
         SimpleNamespace(Name="Botswana"),
-        SimpleNamespace(Name="Brazil"),
+        SimpleNamespace(Name=" Brazil "),
         SimpleNamespace(Name="British Virgin Islands"),
     ]
     matched = _match_option(items, "bra")
     assert matched is not None
-    assert matched.Name == "Brazil"
+    assert matched.Name.strip() == "Brazil"
 
 
-def test_select_option_uses_uia_selection_when_available():
+def test_select_option_uses_uia_selection_and_controller_guard():
     desktop = MagicMock()
+    owner = MagicMock()
     sel_pattern = MagicMock()
-    item_2 = SimpleNamespace(Name="2", GetSelectionItemPattern=lambda: sel_pattern)
-    item_20 = SimpleNamespace(Name="20", GetSelectionItemPattern=MagicMock())
+    item_2 = SimpleNamespace(Name=" 2 ", GetSelectionItemPattern=lambda: sel_pattern)
+    item_20 = SimpleNamespace(Name=" 20 ", GetSelectionItemPattern=MagicMock())
     expand_pattern = MagicMock(ExpandCollapseState=0)
     control = SimpleNamespace(
         GetExpandCollapsePattern=lambda: expand_pattern,
         GetChildren=lambda: [item_20, item_2],
     )
 
-    with patch("windows_mcp.tools.select.uia.ControlFromPoint", return_value=control):
+    with (
+        patch("windows_mcp.tools.select.get_controller", return_value=owner),
+        patch("windows_mcp.tools.select.uia.ControlFromPoint", return_value=control),
+    ):
         chosen = _select_option_at(desktop, [876, 724], "2", delay=0)
 
     assert chosen == "2"
+    owner.checkpoint_current.assert_called_once()
+    owner.record_step_current.assert_called_once()
     expand_pattern.Expand.assert_called_once()
     sel_pattern.Select.assert_called_once()
     desktop.shortcut.assert_not_called()
@@ -53,7 +59,11 @@ def test_select_option_uses_uia_selection_when_available():
 
 def test_select_option_falls_back_to_keyboard_when_no_uia_items():
     desktop = MagicMock()
-    with patch("windows_mcp.tools.select.uia.ControlFromPoint", return_value=None):
+    owner = MagicMock()
+    with (
+        patch("windows_mcp.tools.select.get_controller", return_value=owner),
+        patch("windows_mcp.tools.select.uia.ControlFromPoint", return_value=None),
+    ):
         chosen = _select_option_at(desktop, [1038, 515], "bra", press_enter=True, delay=0)
 
     assert chosen == "bra"
