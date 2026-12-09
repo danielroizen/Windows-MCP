@@ -12,6 +12,7 @@ from windows_mcp.tools import (
     process,
     registry,
     scrape,
+    select,
     shell,
     snapshot,
 )
@@ -24,6 +25,7 @@ _MODULES = [
     filesystem,
     snapshot,
     input,
+    select,
     scrape,
     multi,
     clipboard,
